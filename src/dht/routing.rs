@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -34,7 +34,7 @@ pub struct RoutingTable {
     /// ID of our own
     id: NodeID,
 
-    /// bucket[i] stores nodes that have i common bits with self.id
+    /// bucket[i] stores nodes that have i common leading bits with self.id
     /// [160] is not used, since it's the Node ID of self.
     bucket: [Bucket; BUCKET_MAX + 1],
 }
@@ -215,10 +215,20 @@ impl RoutingTable {
     }
 
     /// get closest nodes to NodeID, append K closest nodes to nodes vector
+    /// The appended nodes are not guaranteed to be ordered by distance.
     pub fn get_k_closest_nodes(&self, id: &NodeID, k: usize, nodes: &mut Vec<NodeAddr>) {
-        // For every node N in bucket i, N and our id, they have i common leading bits.
+        if k == 0 {
+            return;
+        }
+
+        // Explanation of the optimized algorithm
+        //
+        // First, for bucket i, the possible range of dist(node in bucket i, target)
+        // can be calculated in advance.
+        //
+        // For every node N in bucket i, N and our id have i common leading bits.
         // target ^ N.id = (target ^ self.id) ^ (self.id ^ N.id)
-        // Because (self.id ^ N.id) is in bucket i, (self.id ^ N.id) has i leading 0 bits
+        // Because N is in bucket i, (self.id ^ N.id) has i leading 0 bits
         // the possible range of (target ^ N.id) can be determined
         // t = (target ^ self.id)
         // target ^ N.id = t ^ (self.id ^ N.id) will range in
@@ -231,68 +241,54 @@ impl RoutingTable {
         //
         // t[0..i-1] are fixed (same as in t) because d[0..i-1]=0.
         // t[i]^1 is fixed because we are at bucket[i], all node in bucket[i]
-        // must haved[i]=1 (the first differing bit), otherwise they would not be in this bucket.
+        // must have d[i]=1 (the first differing bit), otherwise they would not be in this bucket.
         // bits i+1..159 are free (d[i+1..159] can be anything).
+        //
+        // Second, the distance ranges of different buckets don't overlap. Because
+        // for every bucket i and j, let's say i < j
+        // for all nodes Nj in bucket j, dist(Nj.id, target)[i] will be t[i]
+        // and for all nodes Ni in bucket i, dist(Ni.id, target)[i] will be t[i]^1
+        // so their [i] bits are different, so they don't overlap.
+        //
+        // Third, traverse buckets by the order of their lower bound of distances.
+        // Luckily, we don't have to sort; the order lies in the structure itself.
+        // For any bucket i and bucket j, i != j. If t[i] == 1 and t[j] == 0,
+        // the lower bound of the range of bucket i is strictly lower than that of bucket j.
+        // This is because bucket i has lower_bound[p]=0 while bucket j has
+        // lower_bound[p]=1, where p=min(i,j) is their first differing bit.
+        //
+        // for all j, where t[j] == 1, traverse them in j ascending order.
+        // for all j, where t[j] == 0, traverse them in j descending order.
         let t = dist(id, &self.id);
-        let mut closest: BTreeSet<Dist> = BTreeSet::new();
+        let mut remaining = k;
+        let bit_is_one = |i: usize| t[i / 8] & (0x80u8 >> (i % 8)) != 0;
 
-        let find_closer =
-            |common_prefix_with_self: usize, bucket: &Bucket, closest: &mut BTreeSet<Dist>| {
-                let j = (BUCKET_MAX - common_prefix_with_self) as i32;
-                // For bucket[i], nodes have d = dist(node, self.id) where d[0..i-1]=0 and d[i]=1.
-                // So target XOR node = t XOR d, where:
-                //   xor_mask  = bit i from MSB (= shift_left_by(j), since j-1 from LSB = bit i from MSB)
-                //   upper_mask = bits i+1..159 from MSB (the unconstrained bits, j-1 ones from LSB)
-                //   lower_mask = bits 0..i from MSB (the i+1 constrained bits)
-                //
-                //   lower = (t ^ xor_mask) & lower_mask = [t[0..i-1], t[i]^1, 0..0]
-                //   upper = (t ^ xor_mask) | upper_mask = [t[0..i-1], t[i]^1, 1..1]
-                let xor_mask = one_at_j_bit_only(j - 1); // bit i from MSB
-                let upper_mask = j_ending_ones(j - 1); // bits i+1..159 from MSB
-                let lower_mask = bitwise_not(upper_mask); // bits 0..i from MSB
-                use core::ops::{BitAnd, BitXor};
-                let tmp = bitwise_op(t, xor_mask, u8::bitxor);
-                let lower = bitwise_op(tmp, lower_mask, u8::bitand);
-                // let upper = bitwise_op(tmp, upper_mask, u8::bitor);
+        // t[i] == 1: ascending indices; t[i] == 0: descending indices.
+        let order = (0..BUCKET_MAX)
+            .filter(|&i| bit_is_one(i))
+            .chain((0..BUCKET_MAX).rev().filter(|&i| !bit_is_one(i)));
+        for i in order {
+            let bucket = &self.bucket[i].inuse;
+            if bucket.is_empty() {
+                continue;
+            }
 
-                let add_nodes = if let Some(Dist { dist, .. }) = closest.last() {
-                    // only add nodes when closest have less than k node inside
-                    // or
-                    // if this bucket's possible minimum distance is lesser
-                    // than closest have.
-                    lower < *dist || closest.len() < k
-                } else {
-                    true
-                };
-
-                if add_nodes {
-                    // only add nodes if this bucket may contains closer nodes
-                    for (nid, entry) in bucket.inuse.iter() {
-                        closest.insert(Dist {
-                            dist: dist(id, nid),
-                            addr: NodeAddr {
-                                id: *nid,
-                                addr: entry.addr,
-                            },
-                        });
-                    }
-                    while closest.len() > k {
-                        closest.pop_last();
-                    }
-                }
-            };
-
-        let prefix = common_bits(&self.id, &id) as usize;
-
-        // iterating from bucket [prefix] to END
-        for (i, bucket) in self.bucket[prefix..BUCKET_MAX].iter().enumerate() {
-            find_closer(i + prefix, bucket, &mut closest);
+            let start = nodes.len();
+            nodes.extend(bucket.iter().map(|(nid, entry)| NodeAddr {
+                id: *nid,
+                addr: entry.addr,
+            }));
+            if bucket.len() == remaining {
+                break;
+            }
+            if bucket.len() > remaining {
+                // Earlier buckets are entirely closer; only this bucket needs partitioning.
+                nodes[start..].select_nth_unstable_by_key(remaining, |node| dist(id, &node.id));
+                nodes.truncate(start + remaining);
+                break;
+            }
+            remaining -= bucket.len();
         }
-        // then iterating from prefix down to 0
-        for (i, bucket) in self.bucket[..prefix].iter().enumerate().rev() {
-            find_closer(i, bucket, &mut closest);
-        }
-        *nodes = closest.into_iter().map(|Dist { addr, .. }| addr).collect()
     }
 }
 
@@ -317,58 +313,6 @@ fn common_bits(a: &NodeID, b: &NodeID) -> u32 {
     r
 }
 
-/// simulating (1 << j) - 1; // 00011111 j ones;
-fn j_ending_ones(mut j: i32) -> [u8; 20] {
-    let mut ret = [0u8; 20];
-    for n in ret.iter_mut().rev() {
-        match j {
-            ..=0 => break,
-            1..=7 => {
-                *n = ((1u32 << j) - 1) as u8;
-                j -= 8;
-            }
-            8.. => {
-                *n = !0u8;
-                j -= 8;
-            }
-        }
-    }
-    ret
-}
-
-/// place a 1 at bit j (0-based from LSB)
-fn one_at_j_bit_only(mut j: i32) -> [u8; 20] {
-    let mut ret = [0u8; 20];
-    for n in ret.iter_mut().rev() {
-        match j {
-            ..0 => break,
-            0..8 => {
-                *n = 1 << j;
-                j -= 8;
-            }
-            _ => j -= 8,
-        }
-    }
-    ret
-}
-
-fn bitwise_op<F>(mut a: [u8; 20], b: [u8; 20], op: F) -> [u8; 20]
-where
-    F: Fn(u8, u8) -> u8,
-{
-    for i in 0..20 {
-        a[i] = op(a[i], b[i]);
-    }
-    a
-}
-
-fn bitwise_not(mut a: [u8; 20]) -> [u8; 20] {
-    for i in 0..20 {
-        a[i] = !a[i];
-    }
-    a
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -388,75 +332,6 @@ mod test {
         let a = [0; 20];
         let b = [0xff; 20];
         assert_eq!(common_bits(&a, &b), 0);
-    }
-
-    #[test]
-    fn test_j_ending_ones() {
-        let a = j_ending_ones(0);
-        let exp = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert_eq!(a, exp);
-
-        let a = j_ending_ones(80);
-        let exp = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        ];
-        assert_eq!(a, exp);
-
-        let a = j_ending_ones(160);
-        let exp = [
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        ];
-        assert_eq!(a, exp);
-
-        let a = j_ending_ones(19);
-        let exp = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x7, 0xff, 0xff,
-        ];
-        assert_eq!(a, exp);
-    }
-
-    #[test]
-    fn test_j_one_only() {
-        let a = one_at_j_bit_only(0);
-        let exp = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-        ];
-        assert_eq!(a, exp);
-
-        let a = one_at_j_bit_only(27);
-        let exp = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
-        ];
-        assert_eq!(a, exp);
-
-        let a = one_at_j_bit_only(159);
-        let exp = [
-            0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert_eq!(a, exp);
-    }
-
-    #[test]
-    fn test_bin_op() {
-        let a = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let b = [
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        ];
-        let c = bitwise_op(a, b, |x, y| x & y);
-        assert_eq!(a, c);
     }
 
     fn u32_to_id(a: [u32; 5]) -> NodeID {
@@ -511,7 +386,10 @@ mod test {
         }
 
         let mut test_f = |target: u32, k: usize, exp: Vec<u32>| {
-            let v = k_closest(&mut rt, &node_id(target), k);
+            let mut v = k_closest(&mut rt, &node_id(target), k);
+            let mut exp = exp;
+            v.sort_unstable();
+            exp.sort_unstable();
             assert_eq!(v, exp, "self 73, target {target} k {k}");
         };
         let tcase = [
@@ -521,6 +399,43 @@ mod test {
         ];
         for (t, k, exp) in tcase {
             test_f(t, k, exp);
+        }
+    }
+
+    #[test]
+    fn test_get_k_route_matches_brute_force() {
+        let inputs = [
+            (0..=255).filter(|&id| id != 73).collect::<Vec<_>>(),
+            vec![0, 1, 2, 4, 8, 16, 32, 64, 72, 74, 80, 96, 128, 192, 255],
+            vec![],
+        ];
+        for input in inputs {
+            let mut rt = RoutingTable::new(node_id(73));
+            for id in input {
+                rt.add_route(node_addr(node_id(id)), false);
+            }
+            let inuse: Vec<_> = rt.bucket[..BUCKET_MAX]
+                .iter()
+                .flat_map(|bucket| bucket.inuse.keys().copied())
+                .collect();
+            let targets = (0..=255)
+                .map(node_id)
+                .chain([[0x55; 20], [0xaa; 20], [0xff; 20]]);
+            for target in targets {
+                let mut closest = inuse.clone();
+                closest.sort_by_key(|id| dist(&target, id));
+                for k in [0, 1, K, K + 1, 32, inuse.len() + 1] {
+                    let existing = node_id(0x1_0000);
+                    let mut nodes = vec![node_addr(existing)];
+                    rt.get_k_closest_nodes(&target, k, &mut nodes);
+                    assert_eq!(nodes[0].id, existing);
+                    let mut actual: Vec<_> = nodes[1..].iter().map(|node| node.id).collect();
+                    let mut expected: Vec<_> = closest.iter().copied().take(k).collect();
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected, "target {target:?}, k {k}");
+                }
+            }
         }
     }
 
